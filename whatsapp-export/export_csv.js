@@ -6,6 +6,7 @@ const client = new Client({
     authStrategy: new LocalAuth(),
     puppeteer: {
         headless: true,
+        protocolTimeout: 600000,
         args: ['--no-sandbox', '--disable-setuid-sandbox']
     }
 });
@@ -24,6 +25,37 @@ function formaterDate(timestamp) {
     return d.toLocaleDateString('fr-FR') + ' ' + d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 }
 
+// Evite qu'une discussion bloquee n'arrete tout l'export
+function avecDelai(promesse, ms = 30000) {
+    let minuteur;
+    const delai = new Promise((_, rejeter) => {
+        minuteur = setTimeout(() => rejeter(new Error('Delai depasse')), ms);
+    });
+    return Promise.race([promesse, delai]).finally(() => clearTimeout(minuteur));
+}
+
+// client.getChats() rafraichit les metadonnees de chaque groupe et peut expirer :
+// on ne recupere que les identifiants des discussions individuelles.
+async function listerDiscussionsIndividuelles() {
+    return client.pupPage.evaluate(() =>
+        window.require('WAWebCollections').Chat.getModelsArray()
+            .filter(c => ['c.us', 'lid'].includes(c.id.server))
+            .map(c => c.id._serialized || c.id.$1)
+    );
+}
+
+// contact.number peut contenir un identifiant interne WhatsApp (LID) :
+// seul un id de type c.us correspond a un vrai numero de telephone.
+function numeroTelephone(contact) {
+    return contact && contact.id && contact.id.server === 'c.us' ? contact.id.user : '';
+}
+
+// Certains messages (position, etc.) ont une miniature base64 comme corps
+function corpsMessage(m) {
+    if (!m.body || /^[A-Za-z0-9+/=]{500,}$/.test(m.body)) return `[Media: ${m.type}]`;
+    return m.body;
+}
+
 function resoudreNom(contact, chat) {
     if (contact && contact.name) return { nom: contact.name, source: 'Carnet' };
     if (chat && chat.name && !/^\+?\d[\d\s-]+$/.test(chat.name)) return { nom: chat.name, source: 'Discussion' };
@@ -39,27 +71,29 @@ client.on('qr', (qr) => {
 client.on('ready', async () => {
     console.log('\nConnecte ! Recuperation des discussions et du carnet...');
 
-    const chats = await client.getChats();
+    const idsDiscussions = await listerDiscussionsIndividuelles();
     const contacts = await client.getContacts();
 
-    const chatsIndividuels = chats.filter(c => !c.isGroup);
     const numerosTraites = new Set();
+    let echecs = 0;
     const lignes = [
         'Nom_Prenom;Numero;Source_Nom;Statut_Echange;Date_Dernier_Echange;Contexte_Messages'
     ];
 
-    console.log(`Analyse de ${chatsIndividuels.length} discussions individuelles...`);
+    console.log(`Analyse de ${idsDiscussions.length} discussions individuelles...`);
 
-    for (const chat of chatsIndividuels) {
+    for (const [index, id] of idsDiscussions.entries()) {
+        if (index > 0 && index % 50 === 0) console.log(`  ${index}/${idsDiscussions.length}`);
         try {
-            const contact = await chat.getContact();
-            const numero = contact.number || (chat.id && chat.id.user);
-            if (!numero) continue;
+            const chat = await avecDelai(client.getChatById(id));
+            const contact = await avecDelai(chat.getContact());
+            const numero = numeroTelephone(contact);
+            if (numero === '0') continue; // Compte systeme WhatsApp
 
-            numerosTraites.add(numero);
+            if (numero) numerosTraites.add(numero);
 
             const { nom, source } = resoudreNom(contact, chat);
-            const messages = await chat.fetchMessages({ limit: 10 });
+            const messages = await avecDelai(chat.fetchMessages({ limit: 10 }));
 
             // Ignore uniquement si aucun nom/pseudo ET aucun message
             if (!nom && messages.length === 0) continue;
@@ -78,8 +112,7 @@ client.on('ready', async () => {
 
                 contexte = messages.map(m => {
                     const auteur = m.fromMe ? 'Moi' : 'Contact';
-                    const corps = m.body ? m.body : `[Media: ${m.type}]`;
-                    return `[${formaterDate(m.timestamp)}] ${auteur}: ${corps}`;
+                    return `[${formaterDate(m.timestamp)}] ${auteur}: ${corpsMessage(m)}`;
                 }).join(' // ');
             } else {
                 statut = 'Historique vide-ephemere';
@@ -87,23 +120,27 @@ client.on('ready', async () => {
             }
 
             lignes.push(
-                `"${nettoyerTexte(nomAffiche)}";"+${numero}";"${source}";"${statut}";"${dateDernier}";"${nettoyerTexte(contexte)}"`
+                `"${nettoyerTexte(nomAffiche)}";"${numero ? '+' + numero : ''}";"${source}";"${statut}";"${dateDernier}";"${nettoyerTexte(contexte)}"`
             );
         } catch (err) {
-            // Ignore les discussions systeme ou corrompues
+            // Discussion systeme ou corrompue : ignoree, mais comptee
+            echecs++;
+            if (echecs <= 5) console.warn(`  Discussion ignoree : ${err.message || err}`);
         }
     }
 
     // Ajout des contacts enregistres dans le carnet dont le fil a ete entierement supprime
     for (const contact of contacts) {
-        if (!contact.isUser || !contact.number || !contact.isMyContact) continue;
-        if (numerosTraites.has(contact.number)) continue;
+        const numero = numeroTelephone(contact);
+        if (!contact.isUser || !numero || !contact.isMyContact) continue;
+        if (numerosTraites.has(numero)) continue;
 
         const { nom, source } = resoudreNom(contact, null);
         if (!nom) continue;
 
+        numerosTraites.add(numero);
         lignes.push(
-            `"${nettoyerTexte(nom)}";"+${contact.number}";"${source}";"Contact carnet sans fil";"";"Discussion supprimee - Present dans le carnet"`
+            `"${nettoyerTexte(nom)}";"+${numero}";"${source}";"Contact carnet sans fil";"";"Discussion supprimee - Present dans le carnet"`
         );
     }
 
@@ -111,6 +148,7 @@ client.on('ready', async () => {
     fs.writeFileSync('contacts_echanges.csv', contenuCsv, 'utf8');
 
     console.log(`\nTermine ! ${lignes.length - 1} contacts exportes dans contacts_echanges.csv`);
+    if (echecs > 0) console.log(`${echecs} discussions ignorees suite a une erreur`);
     await client.destroy();
     process.exit(0);
 });
