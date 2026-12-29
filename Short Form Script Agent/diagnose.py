@@ -8,6 +8,7 @@ worse than both the account's own median and the general threshold. Those thresh
 unpublished figures (entry IDs in the comments below).
 """
 import csv
+import re
 import sys
 from datetime import date
 from statistics import median
@@ -88,10 +89,23 @@ def patterns(posts, column):
                   key=lambda row: -row[1])
 
 
+def number(text):
+    text = re.sub(r"[\s%]", "", text or "").replace(",", ".")
+    return float(text) if text else None
+
+
+def iso_date(text):
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", text.strip())
+    return f"{match[3]}-{int(match[2]):02}-{int(match[1]):02}" if match else text.strip()
+
+
 def load(path):
+    """Read a CSV, including French spreadsheet exports (`;` separator, 1 200, 12,5 %, 31/12/2026)."""
     with open(path, newline="", encoding="utf-8-sig") as f:
-        return [{k: (float(v.replace(",", ".")) if v else None) if k in NUMBERS else v for k, v in row.items()}
-                for row in csv.DictReader(f)]
+        text = f.read()
+    rows = csv.DictReader(text.splitlines(), delimiter=";" if ";" in text.split("\n", 1)[0] else ",")
+    return [{k: number(v) if k in NUMBERS else iso_date(v or "") if k == "date" else v for k, v in row.items()}
+            for row in rows]
 
 
 def main():
