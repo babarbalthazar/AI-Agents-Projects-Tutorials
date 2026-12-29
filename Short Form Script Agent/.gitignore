@@ -1,3 +1,4 @@
 transcripts/
 knowledge.db
 __pycache__/
+posts.csv
